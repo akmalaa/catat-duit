@@ -300,6 +300,11 @@ function doPost(e) {
     if (action === 'saveReksadana')     return handleSaveReksadana(body.data || [], null);
     if (action === 'importTransactions') return handleImportBatch(body.data || [], body.month, null);
 
+    // Notif HP (Automate) — wajib token
+    if (action === 'queueNotif')     { checkNotifToken(body.token); return handleQueueNotif(body); }
+    if (action === 'pullNotifQueue') { checkNotifToken(body.token); return handlePullNotifQueue(); }
+    if (action === 'ackNotifQueue')  { checkNotifToken(body.token); return handleAckNotifQueue(body.ids || []); }
+
     return err('Aksi tidak dikenal: ' + action, null);
   } catch(ex) {
     return err('Error: ' + ex.message, null);
@@ -352,6 +357,13 @@ function handleAdd(data, cb) {
     var row = findNextEmptyRow(sheet, MASTER_START, COL_F);
 
     Logger.log('Baris master ditemukan: %s', row);
+
+    // Baris di luar F4:L124 tidak ikut dihitung REKAP/getSummary/getTransactions,
+    // jadi lebih baik gagal (watchdog akan menyimpannya & mencoba lagi) daripada hilang diam-diam.
+    if (row > MASTER_END) {
+      return err('Tabel master ' + sheet.getName() + ' penuh (baris ' + MASTER_START + '-' + MASTER_END +
+        '). Perluas tabel di spreadsheet & MASTER_END di Code.gs.', cb);
+    }
 
     sheet.getRange(row, COL_F).setValue(data.tanggal);
     sheet.getRange(row, COL_G).setValue(data.keterangan || data.kategori);
@@ -427,12 +439,19 @@ function handleImportBatch(rows, monthIndex, cb) {
 
   Logger.log('importTransactions (%s) → %s/%s baris ditulis mulai row %s', sheet.getName(), matrix.length, rows.length, startRow);
 
+  var skipped = rows.length - matrix.length;
+  var msg = matrix.length + ' transaksi berhasil diimport ke ' + sheet.getName() + '!';
+  if (skipped > 0) {
+    msg += ' ⚠️ ' + skipped + ' transaksi TIDAK masuk karena tabel master penuh (maks baris ' + MASTER_END + ').';
+  }
+
   return ok({
     count: matrix.length,
     requested: rows.length,
+    skipped: skipped,
     startRow: startRow,
     sheetName: sheet.getName(),
-  }, matrix.length + ' transaksi berhasil diimport ke ' + sheet.getName() + '!', cb);
+  }, msg, cb);
 }
 
 // ================================================================
@@ -660,6 +679,118 @@ function handleSaveReksadana(funds, cb) {
 
   Logger.log('saveReksadana → %s baris ditulis ke %s', rows.length, RD_SHEET);
   return ok({ count: rows.length }, 'Data reksadana tersimpan ke ' + RD_SHEET + '!', cb);
+}
+
+// ================================================================
+//  Handler: Notif HP (Automate) → tab NOTIF_QUEUE → watchdog
+//
+//  Automate POST {action:'queueNotif', token, pkg, title, text, postedAt}
+//  Watchdog POST {action:'pullNotifQueue', token}  → baris belum di-ack
+//  Watchdog POST {action:'ackNotifQueue', token, ids:[...]}
+//
+//  SETUP: Script Properties → tambah Key "notifToken" | Value: string acak panjang.
+//  Nilai yang sama dipakai di Automate & .env watchdog (CATAT_DUIT_NOTIF_TOKEN).
+// ================================================================
+
+var NOTIF_SHEET   = 'NOTIF_QUEUE';
+var NOTIF_HEADERS = ['id', 'receivedAt', 'pkg', 'title', 'text', 'postedAt', 'ackedAt'];
+var NOTIF_KEEP_DAYS = 60; // baris yang sudah di-ack & lebih tua dari ini dihapus
+
+function checkNotifToken(token) {
+  var expected = PropertiesService.getScriptProperties().getProperty('notifToken');
+  if (!expected) throw new Error('Script Property "notifToken" belum diset.');
+  if (String(token || '') !== expected) throw new Error('Token salah.');
+}
+
+function getNotifSheet() {
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName(NOTIF_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(NOTIF_SHEET);
+    // Plain text: teks notif yang diawali "=" / "+" tidak jadi formula, tanggal tidak di-auto-convert
+    sheet.getRange(1, 1, sheet.getMaxRows(), NOTIF_HEADERS.length).setNumberFormat('@');
+    sheet.getRange(1, 1, 1, NOTIF_HEADERS.length).setValues([NOTIF_HEADERS]);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function handleQueueNotif(body) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var id = Utilities.getUuid();
+    getNotifSheet().appendRow([
+      id,
+      new Date().toISOString(),
+      String(body.pkg || ''),
+      String(body.title || ''),
+      String(body.text || ''),
+      String(body.postedAt || ''),
+      '',
+    ]);
+    return ok({ id: id }, 'queued', null);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handlePullNotifQueue() {
+  var sheet = getNotifSheet();
+  var last = sheet.getLastRow();
+  if (last < 2) return ok([], '', null);
+
+  var values = sheet.getRange(2, 1, last - 1, NOTIF_HEADERS.length).getValues();
+  var out = [];
+  for (var i = 0; i < values.length && out.length < 200; i++) {
+    var r = values[i];
+    if (!r[0] || r[6]) continue; // tanpa id / sudah di-ack
+    out.push({
+      id: String(r[0]),
+      receivedAt: r[1] instanceof Date ? r[1].toISOString() : String(r[1]),
+      pkg: String(r[2]),
+      title: String(r[3]),
+      text: String(r[4]),
+      postedAt: String(r[5]),
+    });
+  }
+  return ok(out, '', null);
+}
+
+function handleAckNotifQueue(ids) {
+  var want = {};
+  for (var k = 0; k < ids.length; k++) want[String(ids[k])] = true;
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sheet = getNotifSheet();
+    var last = sheet.getLastRow();
+    if (last < 2) return ok({ acked: 0 }, '', null);
+
+    var range  = sheet.getRange(2, 1, last - 1, NOTIF_HEADERS.length);
+    var values = range.getValues();
+    var nowIso = new Date().toISOString();
+    var acked  = 0;
+    for (var i = 0; i < values.length; i++) {
+      if (want[String(values[i][0])] && !values[i][6]) {
+        values[i][6] = nowIso;
+        acked++;
+      }
+    }
+    range.setValues(values);
+
+    // Bersihkan baris lama yang sudah di-ack (dari bawah supaya index tidak geser)
+    var cutoff = Date.now() - NOTIF_KEEP_DAYS * 24 * 3600 * 1000;
+    for (var j = values.length - 1; j >= 0; j--) {
+      var ackedAt = values[j][6] ? new Date(values[j][6]).getTime() : NaN;
+      if (!isNaN(ackedAt) && ackedAt < cutoff) sheet.deleteRow(j + 2);
+    }
+
+    return ok({ acked: acked }, '', null);
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ================================================================

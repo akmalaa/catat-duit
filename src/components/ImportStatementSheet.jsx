@@ -103,12 +103,17 @@ export default function ImportStatementSheet({ onClose, onImported, onError }) {
         existing = await fetchRecentTransactions(400, detectedMonth)
       } catch { /* dedup optional — lanjut tanpa cek kalau gagal fetch */ }
 
+      // Satu baris sheet hanya boleh "menutup" satu baris e-statement. Tanpa ini,
+      // 2x Rp6.900 di hari yang sama dianggap dobel semua padahal sheet baru punya 1.
+      const unmatched = [...existing]
       const withMeta = mapped.map(tx => {
-        const isDup = existing.some(ex =>
+        const idx = unmatched.findIndex(ex =>
           ex.tanggal === tx.tanggal &&
           ex.tipe === tx.tipe &&
           Number(ex.nominal) === Number(tx.nominal)
         )
+        const isDup = idx !== -1
+        if (isDup) unmatched.splice(idx, 1)
         return { ...tx, _id: nextId(), include: !isDup, isDup }
       })
 
@@ -138,7 +143,7 @@ export default function ImportStatementSheet({ onClose, onImported, onError }) {
       const payload = includedRows.map(({ _id, include, isDup, _raw, _jam, ...tx }) => tx)
       const data = await importTransactions(monthIndex, payload)
       clearImportDraft()   // sudah masuk spreadsheet — draft tidak perlu lagi
-      setResult({ ok: true, count: data.count, sheetName: data.sheetName })
+      setResult({ ok: true, count: data.count, skipped: data.skipped || 0, sheetName: data.sheetName })
       setStep('result')
       onImported(monthIndex)
     } catch (e) {
@@ -261,6 +266,12 @@ export default function ImportStatementSheet({ onClose, onImported, onError }) {
                   <CheckCircle size={18} weight="bold" aria-hidden="true" className="text-income" />
                   {result.count} transaksi berhasil diimport ke sheet {result.sheetName}.
                 </p>
+                {result.skipped > 0 && (
+                  <p className="card-body import-result-msg">
+                    <XCircle size={18} weight="bold" aria-hidden="true" className="text-expense" />
+                    {result.skipped} transaksi TIDAK masuk karena tabel master sheet {result.sheetName} sudah penuh.
+                  </p>
+                )}
                 <button className="btn-primary btn-full" onClick={onClose}>Selesai</button>
               </>
             ) : (
