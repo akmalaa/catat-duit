@@ -1,4 +1,4 @@
-import { hasSubKategori } from './constants'
+import { hasSubKategori, TRANSFER_CATEGORIES } from './constants'
 
 const DAY_NAMES = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu']
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Ags', 'Sep', 'Okt', 'Nov', 'Des']
@@ -21,6 +21,31 @@ export function getExpenseAmount(tx) {
 
 export function isExpense(tx) {
   return getExpenseAmount(tx) > 0
+}
+
+// Bukan konsumsi: uang cuma pindah dompet (dihitung nanti saat dibelanjakan
+// dari Gopay/Shopeepay/Cash) atau ditabung.
+export const NON_KONSUMSI_CATEGORIES = [...TRANSFER_CATEGORIES, 'Investasi/Nabung']
+
+/**
+ * Transfer ke rekening sendiri (mis. Mandiri → Jago) atau pindah Kantong Jago.
+ * Tidak ada kategorinya di sheet, jadi dikenali dari keterangan:
+ * "TF - <nama pemilik>" / "Kantong Jago". ownerName opsional.
+ */
+export function isSelfTransfer(tx, ownerName = '') {
+  const ket = String(tx.keterangan || '').trim().toUpperCase()
+  if (ket.startsWith('KANTONG JAGO')) return true
+  const name = String(ownerName || '').trim().toUpperCase()
+  if (name.length < 5) return false
+  // Nama di email bisa terpotong — cukup cocokkan 14 huruf pertama
+  return ket.startsWith(`TF - ${name.slice(0, 14)}`)
+}
+
+/** Konsumsi = pengeluaran yang benar-benar habis dipakai bulan ini. */
+export function isKonsumsi(tx, { ownerName = '' } = {}) {
+  return isExpense(tx) &&
+    !NON_KONSUMSI_CATEGORIES.includes(tx.kategori) &&
+    !isSelfTransfer(tx, ownerName)
 }
 
 export function formatDayLabel(dateObj) {
@@ -79,7 +104,7 @@ function weekRangeLabel(week, daysInMonth) {
   return `${start}–${end}`
 }
 
-export function getWeeklyExpenses(txns, monthIndex, year = new Date().getFullYear(), metode = 'All') {
+export function getWeeklyExpenses(txns, monthIndex, year = new Date().getFullYear(), metode = 'All', include = isExpense) {
   const daysInMonth = new Date(year, monthIndex + 1, 0).getDate()
   const weeks = Array.from({ length: 5 }, (_, i) => {
     const week = i + 1
@@ -92,7 +117,7 @@ export function getWeeklyExpenses(txns, monthIndex, year = new Date().getFullYea
   })
 
   for (const tx of txns) {
-    if (!isExpense(tx)) continue
+    if (!include(tx)) continue
     if (metode !== 'All' && tx.metode !== metode) continue
     const d = parseTanggal(tx.tanggal)
     if (!d || d.getMonth() !== monthIndex || d.getFullYear() !== year) continue
